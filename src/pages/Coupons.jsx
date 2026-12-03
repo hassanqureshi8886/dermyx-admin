@@ -1,22 +1,50 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import axios from 'axios'
 import { backendUrl, currency } from '../App'
 import { toast } from 'react-toastify'
 
+const RANGES = [
+  { key: '7',   label: 'Last 7 days',    days: 7   },
+  { key: '15',  label: 'Last 15 days',   days: 15  },
+  { key: '30',  label: 'Last 30 days',   days: 30  },
+  { key: '90',  label: 'Last 3 months',  days: 90  },
+  { key: 'all', label: 'All time',       days: null },
+]
+
+// Compute the cutoff timestamp from a range key at call time (not at render
+// time) so the value is always a stable integer for the selected key.
+const sinceForKey = (key) => {
+  const range = RANGES.find(r => r.key === key)
+  return range?.days ? Date.now() - range.days * 24 * 60 * 60 * 1000 : null
+}
+
+const StatCard = ({ label, value }) => (
+  <div className='border-2 border-gray-200 rounded p-4'>
+    <p className='text-[11px] uppercase tracking-wide text-gray-500'>{label}</p>
+    <p className='text-2xl font-bold text-gray-800 mt-1'>{value}</p>
+  </div>
+)
+
 const Coupons = ({ token }) => {
 
-  const [coupons, setCoupons] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [newCode, setNewCode] = useState('')
-  const [newPercent, setNewPercent] = useState('')
-  const [adding, setAdding] = useState(false)
+  const [coupons, setCoupons]           = useState([])
+  const [loading, setLoading]           = useState(true)
+  const [rangeKey, setRangeKey]         = useState('all')
+  const [newCode, setNewCode]           = useState('')
+  const [newPercent, setNewPercent]     = useState('')
+  const [adding, setAdding]             = useState(false)
   const [updatingCode, setUpdatingCode] = useState('')
 
-  const fetchCoupons = async () => {
+  // fetchCoupons always reads rangeKey from state so it never captures a stale
+  // closure value. The key is passed explicitly so it can also be used right
+  // after a setRangeKey call before the state has propagated.
+  const fetchCoupons = useCallback(async (key = rangeKey) => {
     if (!token) return
     try {
       setLoading(true)
-      const response = await axios.post(backendUrl + '/api/coupon/list', {}, { headers: { token } })
+      const sinceTs = sinceForKey(key)
+      const body = sinceTs ? { since: sinceTs } : {}
+      const response = await axios.post(backendUrl + '/api/coupon/list', body, { headers: { token } })
       if (response.data.success) {
         setCoupons(response.data.coupons)
       } else {
@@ -27,11 +55,20 @@ const Coupons = ({ token }) => {
     } finally {
       setLoading(false)
     }
-  }
+  }, [token, rangeKey])
 
+  // Re-fetch whenever the selected period or token changes.
   useEffect(() => {
-    fetchCoupons()
-  }, [token])
+    fetchCoupons(rangeKey)
+  }, [token, rangeKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Switch period AND immediately fetch with the new key.
+  const handleRangeChange = (key) => {
+    setRangeKey(key)
+    // fetchCoupons is called with the new key directly because setRangeKey is
+    // async — the useEffect above will also fire, but the fetch is idempotent.
+    fetchCoupons(key)
+  }
 
   const addHandler = async (e) => {
     e.preventDefault()
@@ -46,7 +83,7 @@ const Coupons = ({ token }) => {
         toast.success(response.data.message)
         setNewCode('')
         setNewPercent('')
-        await fetchCoupons()
+        await fetchCoupons(rangeKey)
       } else {
         toast.error(response.data.message)
       }
@@ -67,7 +104,7 @@ const Coupons = ({ token }) => {
       )
       if (response.data.success) {
         toast.success(response.data.message)
-        await fetchCoupons()
+        await fetchCoupons(rangeKey)
       } else {
         toast.error(response.data.message)
       }
@@ -78,15 +115,18 @@ const Coupons = ({ token }) => {
     }
   }
 
-  const totalUses = coupons.reduce((sum, coupon) => sum + coupon.uses, 0)
-  const totalCustomers = coupons.reduce((sum, coupon) => sum + coupon.customers, 0)
+  const totalUses      = coupons.reduce((sum, c) => sum + c.uses, 0)
+  const totalCustomers = coupons.reduce((sum, c) => sum + c.customers, 0)
+  const totalDiscount  = coupons.reduce((sum, c) => sum + c.totalDiscount, 0)
+  const activeCodes    = coupons.filter(c => c.active).length
 
   return (
     <div>
+      {/* Header */}
       <div className='flex items-center justify-between mb-4 flex-wrap gap-3'>
         <h3 className='text-lg font-semibold'>Discount Codes</h3>
         <button
-          onClick={fetchCoupons}
+          onClick={() => fetchCoupons(rangeKey)}
           className='border border-gray-300 px-4 py-1.5 rounded text-sm hover:bg-gray-100 transition-colors'
         >
           Refresh
@@ -98,17 +138,32 @@ const Coupons = ({ token }) => {
         Deactivated codes stay listed with their history but cannot be used at checkout until they are activated again.
       </p>
 
-      <div className='grid grid-cols-2 gap-3 mb-6 max-w-md'>
-        <div className='border-2 border-gray-200 rounded p-4'>
-          <p className='text-xs uppercase tracking-wide text-gray-500'>Total Redemptions</p>
-          <p className='text-2xl font-bold text-gray-800 mt-1'>{totalUses}</p>
-        </div>
-        <div className='border-2 border-gray-200 rounded p-4'>
-          <p className='text-xs uppercase tracking-wide text-gray-500'>Customers Using Codes</p>
-          <p className='text-2xl font-bold text-gray-800 mt-1'>{totalCustomers}</p>
-        </div>
+      {/* Period filter */}
+      <div className='flex flex-wrap gap-2 mb-4'>
+        {RANGES.map((range) => (
+          <button
+            key={range.key}
+            onClick={() => handleRangeChange(range.key)}
+            className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+              rangeKey === range.key
+                ? 'bg-black text-white border-black'
+                : 'border-gray-300 text-gray-600 hover:bg-gray-100'
+            }`}
+          >
+            {range.label}
+          </button>
+        ))}
       </div>
 
+      {/* Summary cards */}
+      <div className='grid grid-cols-2 lg:grid-cols-4 gap-3 mb-6'>
+        <StatCard label='Orders With Code'    value={totalUses} />
+        <StatCard label='Unique Customers'    value={totalCustomers} />
+        <StatCard label='Total Discount Given' value={`${currency}${totalDiscount.toLocaleString('en-US', { maximumFractionDigits: 2 })}`} />
+        <StatCard label='Active Codes'         value={activeCodes} />
+      </div>
+
+      {/* Add code form */}
       <form onSubmit={addHandler} className='border-2 border-gray-200 rounded p-4 mb-6'>
         <p className='text-sm font-semibold text-gray-800 mb-3'>Add a discount code</p>
         <div className='flex flex-col sm:flex-row sm:items-end gap-3'>
@@ -156,6 +211,7 @@ const Coupons = ({ token }) => {
         </div>
       </form>
 
+      {/* Coupons table */}
       <div className='border-2 border-gray-200 overflow-x-auto'>
         <div className='min-w-[640px]'>
           <div className='grid grid-cols-[1fr_0.7fr_0.8fr_0.8fr_1fr_auto] gap-3 bg-gray-100 px-4 py-3 text-[11px] font-semibold uppercase tracking-wide text-gray-600'>
